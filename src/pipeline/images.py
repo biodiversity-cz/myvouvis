@@ -10,6 +10,7 @@ import tifffile
 from PIL import Image
 
 from pipeline.exceptions import PipelineError
+from pipeline.timing import active_bucket, observe
 
 # Herbarium sheets at 600 dpi easily exceed PIL's default ~89 MP limit.
 # Raise to 400 MP to avoid false-positive warnings while keeping the
@@ -105,7 +106,11 @@ def materialize_sheet_path(path: Path) -> Iterator[Path]:
         yield resolved
         return
 
-    tmp_path = _materialize_tiff_to_jpeg(resolved)
+    tmp_path = observe(
+        active_bucket(),
+        "materialize_s",
+        lambda: _materialize_tiff_to_jpeg(resolved),
+    )
     try:
         yield tmp_path
     finally:

@@ -24,7 +24,7 @@ Usage - formats:
                                          yolov5s_edgetpu.tflite     # TensorFlow Edge TPU
 """
 
-import os, argparse, sys, inspect
+import os, argparse, sys, inspect, time
 from pathlib import Path
 from pandas import read_csv
 import torch
@@ -42,6 +42,46 @@ from utils.general import (LOGGER, check_file, check_img_size, check_imshow, che
                            increment_path, non_max_suppression, print_args, scale_coords, strip_optimizer, xyxy2xywh)
 from utils.plots import Annotator, AnnotatorLandmark, colors, save_one_box
 from utils.torch_utils import select_device, time_sync
+
+
+def _clock(timings):
+    """Monotonic start stamp for optional breakdowns. No CUDA sync."""
+    if timings is None:
+        return None
+    try:
+        return time.perf_counter()
+    except Exception:
+        return None
+
+
+def _timing_add(timings, key, start):
+    if timings is None or start is None:
+        return
+    try:
+        dur = round(time.perf_counter() - start, 3)
+        if not isinstance(dur, float) or dur != dur or dur in (float("inf"), float("-inf")):
+            return
+        prev = timings.get(key)
+        if isinstance(prev, (int, float)) and not isinstance(prev, bool):
+            timings[key] = round(float(prev) + dur, 3)
+        else:
+            timings[key] = dur
+    except Exception:
+        return
+
+
+def _iter_timed(dataset, timings):
+    """Time LoadImages/LoadStreams next() without touching the loop body."""
+    iterator = iter(dataset)
+    while True:
+        start = _clock(timings)
+        try:
+            item = next(iterator)
+        except StopIteration:
+            return
+        _timing_add(timings, "detect_decode_s", start)
+        yield item
+
 
 @torch.no_grad()
 def run(
@@ -75,6 +115,7 @@ def run(
         half=False,  # use FP16 half-precision inference
         dnn=False,  # use OpenCV DNN for ONNX inference
         LOGGER=LOGGER,
+        timings=None,
 ):
     dir_base = os.path.dirname(__file__)
     if anno_type in ['PREP','Archival_Detector']:
@@ -112,6 +153,7 @@ def run(
     (save_dir / 'labels' if save_txt else save_dir).mkdir(parents=True, exist_ok=True)  # make dir
 
     # Load model
+    load_start = _clock(timings)
     device = select_device(device)
     model = DetectMultiBackend(weights, device=device, dnn=dnn, data=data, fp16=half)
     stride, names, pt = model.stride, model.names, model.pt
@@ -134,8 +176,10 @@ def run(
 
     # Run inference
     model.warmup(imgsz=(1 if pt else bs, 3, *imgsz))  # warmup
+    _timing_add(timings, "detect_model_load_s", load_start)
     dt, seen = [0.0, 0.0, 0.0], 0
-    for path, im, im0s, vid_cap, s in dataset:
+    loader = _iter_timed(dataset, timings) if timings is not None else dataset
+    for path, im, im0s, vid_cap, s in loader:
         t1 = time_sync()
         im = torch.from_numpy(im).to(device)
         im = im.half() if model.fp16 else im.float()  # uint8 to fp16/32
@@ -161,6 +205,7 @@ def run(
         # Process predictions
         for i, det in enumerate(pred):  # per image
             seen += 1
+            ann_start = _clock(timings)
             if webcam:  # batch_size >= 1
                 p, im0, frame = path[i], im0s[i].copy(), dataset.count
                 s += f'{i}: '
@@ -206,6 +251,7 @@ def run(
 
             # Stream results
             im0 = annotator.result()
+            _timing_add(timings, "detect_annotate_s", ann_start)
             if view_img:
                 cv2.imshow(str(p), im0)
                 cv2.waitKey(1)  # 1 millisecond
@@ -233,6 +279,13 @@ def run(
         LOGGER.info(f'{s}Done. ({t3 - t2:.3f}s)')
 
     # Print results
+    if timings is not None:
+        try:
+            timings["detect_preprocess_s"] = round(dt[0], 3)
+            timings["detect_infer_s"] = round(dt[1], 3)
+            timings["detect_nms_s"] = round(dt[2], 3)
+        except Exception:
+            pass
     t = tuple(x / seen * 1E3 for x in dt)  # speeds per image
     LOGGER.info(f'Speed: %.1fms pre-process, %.1fms inference, %.1fms NMS per image at shape {(1, 3, *imgsz)}' % t)
     if save_txt or save_img:

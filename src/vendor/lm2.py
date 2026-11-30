@@ -6,6 +6,7 @@ import sys
 from functools import lru_cache
 from pathlib import Path
 
+from pipeline.timing import active_bucket, observe
 from pipeline.types import Detection
 from settings import Settings
 
@@ -65,10 +66,11 @@ def detect_archival_labels(image_path: Path, settings: Settings) -> tuple[Detect
     from component_detector.detect import run  # noqa: PLC0415
 
     logger = logging.getLogger("lm2")
+    bucket = active_bucket()
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         staged = tmp_path / "sheet.jpg"
-        shutil.copy2(image_path, staged)
+        observe(bucket, "detect_copy_s", lambda: shutil.copy2(image_path, staged))
         out_labels = tmp_path / "out" / "labels"
         out_labels.mkdir(parents=True, exist_ok=True)
 
@@ -87,18 +89,21 @@ def detect_archival_labels(image_path: Path, settings: Settings) -> tuple[Detect
             exist_ok=True,
             device=settings.lm2_device,
             LOGGER=logger,
+            timings=None if bucket is None else bucket.values,
         )
 
         label_file = out_labels / f"{staged.stem}.txt"
         if not label_file.is_file():
             return ()
 
-        from PIL import Image  # noqa: PLC0415
+        def _read_labels() -> tuple[Detection, ...]:
+            from PIL import Image  # noqa: PLC0415
 
-        with Image.open(image_path) as im:
-            w, h = im.size
+            with Image.open(image_path) as im:
+                width, height = im.size
+            return _parse_yolo_labels(label_file, width, height)
 
-        return _parse_yolo_labels(label_file, w, h)
+        return observe(bucket, "detect_parse_s", _read_labels)
 
 
 def _parse_yolo_labels(path: Path, width: int, height: int) -> tuple[Detection, ...]:

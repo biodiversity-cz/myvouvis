@@ -11,6 +11,7 @@ import yaml
 from openai import OpenAI
 
 from pipeline.exceptions import LlmParseError
+from pipeline.timing import active_bucket, observe
 from settings import Settings
 
 
@@ -41,32 +42,42 @@ def extract_label_json(image_bytes: bytes, mime: str, settings: Settings) -> dic
     if not settings.openai_api_key:
         raise LlmParseError("OPENAI_API_KEY is not set")
 
+    bucket = active_bucket()
     client = _openai_client(settings.openai_api_key, settings.openai_base_url)
-    b64 = base64.standard_b64encode(image_bytes).decode("ascii")
+    b64 = observe(
+        bucket,
+        "llm_b64_s",
+        lambda: base64.standard_b64encode(image_bytes).decode("ascii"),
+    )
     system = _cached_system_prompt(str(settings.prompt_path.resolve()))
 
-    response = client.chat.completions.create(
-        model=settings.resolved_llm_model(),
-        messages=[
-            {"role": "system", "content": system},
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "Extract label fields from this herbarium specimen label image.",
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {"url": f"data:{mime};base64,{b64}"},
-                    },
-                ],
-            },
-        ],
-        response_format={"type": "json_object"},
-    )
+    def _create() -> Any:
+        return client.chat.completions.create(
+            model=settings.resolved_llm_model(),
+            messages=[
+                {"role": "system", "content": system},
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                "Extract label fields from this herbarium specimen label image."
+                            ),
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:{mime};base64,{b64}"},
+                        },
+                    ],
+                },
+            ],
+            response_format={"type": "json_object"},
+        )
+
+    response = observe(bucket, "llm_http_s", _create)
     text = (response.choices[0].message.content or "").strip()
-    return _parse_json(text)
+    return observe(bucket, "llm_parse_s", lambda: _parse_json(text))
 
 
 def _parse_json(text: str) -> dict[str, Any]:
